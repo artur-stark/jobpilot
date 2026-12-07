@@ -18,3 +18,8 @@ data/raw/
 data/profile/
 
 .env
+
+# browser artefacts: session state and traces never belong in the repo
+.playwright-mcp/
+storage_state.json
+*.har

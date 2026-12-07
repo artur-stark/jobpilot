@@ -1,4 +1,4 @@
-# Hard filters, applied before scoring (step 3 of the roadmap).
+# Hard filters, applied before scoring (step 4 of the roadmap).
 # The collector stores everything; filtering/scoring reads these settings.
 
 locations:

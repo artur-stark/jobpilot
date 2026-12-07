@@ -20,9 +20,13 @@ route the best ones to a review queue.
 | 1 | Generic `feed` (RSS/Atom) and `jsonapi` adapters, declarative YAML mapping | done |
 | 2 | Dedupe: exact fingerprint + fuzzy merge, cluster with a primary record | done |
 | 3 | hh.ru: 16 search RSS feeds (Ekb `area 3`, remote RF `area 113`), no app needed | done |
-| 4 | Hard filters + scoring against 4 personas (python / js / embedded / qa) | next |
+| 3.5 | Enrichment from the hh vacancy page: skills, full text, `validThrough`, archive state | next |
+| 4 | Hard filters + scoring against 4 personas (python / js / embedded / qa) | planned |
 | 5 | Cover letters with a fact validator, Telegram review queue | planned |
 | 6 | Tracker with follow-up reminders and funnel analytics | planned |
+
+Canonical roadmap and decisions: [`docs/DECISIONS.md`](docs/DECISIONS.md);
+current state: [`memory-bank/`](memory-bank/); agent conventions: `.clinerules`.
 
 ### hh.ru without an application
 

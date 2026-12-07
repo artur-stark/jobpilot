@@ -1,0 +1,55 @@
+# jobpilot — project conventions (for Cline)
+
+Python 3.11+ vacancy pipeline: `sources → normalize → db → CLI`.
+Context lives in `README.md` (overview) and `docs/DECISIONS.md` (canonical).
+
+## At the start of every task
+- Read `memory-bank/activeContext.md` (current focus), then
+  `memory-bank/progress.md` (roadmap state).
+- Canonical roadmap + decisions: `docs/DECISIONS.md`. If README disagrees, trust
+  DECISIONS and fix the README.
+
+## Architecture
+- Layout: `src/jobpilot/{sources,normalize,db}` + `cli.py`; keep this separation.
+- Everything downstream of `RawVacancy` is source-agnostic.
+- Adding a board = a `config/sources.yml` edit; an adapter only if truly needed.
+- Business logic lives in modules, not in `cli.py` command handlers: the CLI
+  parses arguments and renders output, orchestration belongs to a service module.
+
+## Data & config
+- Sources/filters/profile are declarative YAML in `config/`.
+- Discovery vs structure: RSS / open JSON APIs are the default for collecting
+  postings. An SSR HTML page (with JSON-LD) is allowed when it is the only
+  carrier of structured fields — skills, experience, `validThrough`, archive
+  state. Rules for it: no JS-challenge or captcha bypass, at most one request
+  per second per host, one adapter per site, and the decision recorded in
+  `docs/DECISIONS.md`.
+- No mass automated applications, no proxy rotation, no fake accounts.
+
+## Data integrity
+- A schema change ships with a migration (`schema_version` + `ALTER TABLE`),
+  not just `create_all`: the existing `data/jobpilot.db` must keep working.
+- Do not refactor outside the task scope; do not add dependencies without need.
+
+## Safety
+- No credentials in DB, code, logs or commits — only `.env` (git-ignored).
+- Browser artefacts (`storage_state.json`, `.playwright-mcp/`, `*.har`) never
+  enter the repo.
+- Never invent facts for cover letters: only `config/profile.yml` facts/projects.
+- Third-party search results (Tavily) are a pointer to sources, not a source: a
+  fact without a loadable URL never reaches an outgoing message.
+
+## Quality gates (before finishing a task)
+- `ruff check src tests` → clean.
+- `pytest` → all green; no `skip`/`xfail` without a reason. CI holds the enforced
+  count, so no test number is quoted here.
+- New behaviour ships with a test; pipeline changes (collect → dedupe → feed)
+  deserve an integration test on an in-memory SQLite database.
+- Keep type hints; type new public functions.
+
+## Process files
+`.clinerules`, `memory-bank/`, and `docs/DECISIONS.md` were added by an external
+review on 2026-12-08 and amended the same day (HTML policy, migrations, tooling
+policy). No source code was changed by that review. Keep
+`memory-bank/activeContext.md` and `memory-bank/progress.md` current after each
+task, and keep the roadmap only in `docs/DECISIONS.md`.
