@@ -61,12 +61,15 @@ account bans are treated as a design constraint, not an obstacle to work around.
   sources/                        normalize/                  db/
   ├── feed.py     (RSS)      ─┐   ├── extract.py  (heuristics)  ├── Vacancy
   ├── hh_rss.py   (hh.ru)    ─┼─▶ ├── fingerprint.py            ├── VacancyCluster
-  ├── jsonapi.py  (JSON)     ─┤   └── dedupe.py   (clusters)    └── SourceRun
-  ├── fake.py     (demo)     ─┘                                 (SQLite, WAL)
-  └── registry.py
-                                     │
-                                     ▼
-                               cli.py: collect | feed | stats
+  ├── hh_page.py  (hh page)  ─┤   └── dedupe.py   (clusters)    └── SourceRun
+  ├── jsonapi.py  (JSON)     ─┤                                 (SQLite, WAL)
+  ├── fake.py     (demo)     ─┘
+  └── registry.py                     │
+                                      ▼
+                              enrich.py: page snapshot per cluster
+                                      │
+                                      ▼
+                                cli.py: collect | enrich | feed | stats
 ```
 
 Everything downstream of `RawVacancy` is source-agnostic: adding a board is a
@@ -109,15 +112,43 @@ sources:
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 
-.venv/bin/jobpilot collect            # fetch all enabled sources
-.venv/bin/jobpilot feed --limit 20    # deduplicated feed
+.venv/bin/jobpilot collect             # fetch all enabled sources
+.venv/bin/jobpilot enrich --top 40     # hh pages: skills, grade, archive state
+.venv/bin/jobpilot feed --limit 20     # deduplicated feed (archived hidden)
 .venv/bin/jobpilot feed --remote --level middle
-.venv/bin/jobpilot stats              # coverage and source health
+.venv/bin/jobpilot stats               # coverage and source health
 ```
 
 First run against five live sources (Nov 2026): 284 postings fetched,
 256 unique clusters, 28 duplicates collapsed, 0 errors. After adding the hh.ru
-RSS layer: 545 postings, 392 unique clusters, 153 duplicates collapsed.
+RSS layer: 545 postings, 392 unique clusters, 153 duplicates collapsed. The first
+enrichment pass (Dec 2026): 116 pages fetched, 49 with a skills list, 51 already
+archived — i.e. half of what the RSS still advertises is gone.
+
+## Enrichment (hh page)
+
+The RSS summary is ~140 characters: no skills, no grade, no deadline, and an
+archived posting still looks fresh. Those fields exist in the SSR vacancy page,
+so `jobpilot enrich` fetches one page per **cluster** (not per feed row — the same
+job often appears in 2–6 queries) and stores a snapshot.
+
+| Field | Source on the page |
+| --- | --- |
+| skills | `[data-qa="skills-element"]` list |
+| grade | `[data-qa="vacancy-experience"]` ("3–6 лет" → `middle`), meta tag fallback for archived pages |
+| full text | `JobPosting.description` in JSON-LD (0.9–4.6 KB vs 140 chars) |
+| deadline | `validThrough`, absolute url date → `valid_through` (UTC) |
+| liveness | `vacancy-archive-description` / `vacancy-title-archived-text` markers; the words "в архиве" are *not* used — they also appear in live markup |
+| salary | `Зарплата: …` in the meta description, plus the gross/net wording |
+
+Politeness policy, learned the hard way: 1 req/s sustained earns **HTTP 403 after
+~100 pages**. The default is now one page every two seconds with jitter
+(`JOBPILOT_ENRICH_RPS=0.5`), 40 pages per run (`JOBPILOT_ENRICH_TOP`), and the run
+**stops at the first 403/429** instead of retrying — the cluster stays
+`enriched_at = NULL`, so the next run resumes where this one stopped. No captcha
+solving, no proxy rotation.
+
+`feed` hides archived postings unless `--show-archived` is passed.
 
 ## Dedupe
 
@@ -155,14 +186,17 @@ yields three fields.
 ## Tests
 
 ```bash
-.venv/bin/pytest      # 43 tests
+.venv/bin/pytest
 .venv/bin/ruff check src tests
 ```
 
 ## Non-goals
 
 - No HTML scraping by default: RSS and open JSON APIs cover most of the market;
-  an adapter for a specific site is added only when the data is unique.
+  an SSR page is parsed only when it is the only carrier of structured fields
+  (hh vacancy pages: skills, grade, `validThrough`, archive state), one request
+  per second per host at most, no bot-challenge bypass. Recorded in
+  `docs/DECISIONS.md`.
 - No mass automated applications, no proxy rotation, no fake accounts.
 - No credentials in the database: tokens live in `.env` (git-ignored).
 

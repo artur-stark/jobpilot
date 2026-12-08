@@ -13,20 +13,27 @@ The roadmap lives here only — `memory-bank/progress.md` tracks now/next.
 2. Dedupe: exact fingerprint + fuzzy merge (clusters, primary record) — **done**
 3. hh.ru via search RSS (16 queries; area 3 = Ekb, 113 = RF remote) — **done**
 3.5. Enrichment from the hh vacancy page (skills, full text, `validThrough`,
-   archive state) — **next**
-4. Hard filters + scoring against 4 personas — **planned**
+   archive state) — **done** (2026-12-09)
+4. Hard filters + scoring against 4 personas — **next**
 5. Cover letters with a fact validator + Telegram review queue — **planned**
 6. Tracker with reminders + funnel analytics — **planned**
 
-Why 3.5 goes before 4: scoring weighs skills at 0.45, but only the page carries
+Why 3.5 went before 4: scoring weighs skills at 0.45, but only the page carries
 them. The RSS summary is ~140 characters, has no skills and no grade (238 of 545
-rows have `experience = NULL`), and no liveness signal — an Ekaterinburg posting
-from 20.11 was archived on 23.11 and still shows as fresh. Verified on a live
+rows had `experience = NULL`), and no liveness signal — an Ekaterinburg posting
+from 20.11 was archived on 23.11 and still showed as fresh. Verified on a live
 page: an anonymous `httpx` GET returns 816 KB of SSR markup with `JobPosting`
 JSON-LD (3200-char description, `datePosted`, `validThrough`, `jobLocation`), a
 9-item skills list via `[data-qa="skills-element"]` and the
 `vacancy-archive-description` marker. No new dependency: `httpx` and
 `selectolax` are already in use.
+
+What step 3.5 shipped (2026-12-09): `sources/hh_page.py` (parser),
+`enrich.py` (selection + writes), `jobpilot enrich [--top|--all|--ids|--rps|
+--dry-run]`, schema version 2 with a migration, `feed` hides archived postings
+(`--show-archived` opts back in), `stats` shows `pages enriched` /
+`postings archived`. First pass: 116 pages, 49 with skills, 51 archived, 12
+requests rejected with 403 (see the rate-limit note below).
 
 The stale header of `config/filters.yml` ("step 3 of the roadmap") was fixed in
 place: filters + scoring is **Step 4**.
@@ -40,6 +47,26 @@ place: filters + scoring is **Step 4**.
   0 errors). Structural fields — skills, full description, `validThrough`,
   archive state — come from the SSR vacancy page in step 3.5. The API stays a
   future upgrade, not a blocker.
+- **hh page parsing anchors on JSON-LD and `data-qa`, never on CSS classes.**
+  `JobPosting` JSON-LD gives title/company/city/description/`datePosted`/
+  `validThrough`; `data-qa` markers give skills, grade and the archive state
+  (hh keeps those stable for its own tests, class names are hashed per build).
+  The grade falls back to the `Требуемый опыт:` meta tag because archived pages
+  hide the info block.
+- **Archived ≠ the words "в архиве".** That phrase also appears in the state of
+  live postings, so liveness is decided by the `vacancy-archive-description` /
+  `vacancy-title-archived-text` markers. Checked both ways on live pages: two
+  archived ids carried the markers and the banner, two live ones carried neither.
+- **Enrichment is per cluster and resumable.** One request per cluster (a job
+  appears in 2–6 hh queries), the parsed fields are written to the primary row
+  the feed displays, and `enriched_at` marks the cluster as done so a rerun skips
+  it. Selection is a cheap offline score (persona titles/tags, salary, remote,
+  home city) — it orders candidates, it is not the step 4 scoring.
+- **hh rate-limits sustained crawling.** 1 req/s for ~100 pages returned HTTP
+  403 on 12 of 150 requests. Defaults are now `enrich_rps = 0.5` with jitter,
+  `enrich_top = 40`, `enrich_max = 100`, and a run **stops at the first 403/429**
+  instead of retrying; the un-enriched clusters simply come back next run. This
+  is a hard limit to design around, not to bypass.
 - **Source-agnostic downstream.** Everything after `RawVacancy` ignores the board;
   a new board is usually a `config/sources.yml` entry, not a new module.
 - **Dedupe is two-stage.** Exact `sha256(company | title | description[:1500])`
@@ -51,10 +78,11 @@ place: filters + scoring is **Step 4**.
   splits hh labels by the next known label (line breaks are collapsed upstream).
 - **Migrations before columns.** `init_db()` is `SQLModel.metadata.create_all()`,
   which never alters an existing table. Every schema change therefore ships with
-  a `schema_version` step that applies `ALTER TABLE ADD COLUMN` to the current
-  `data/jobpilot.db` (545 rows, git-ignored) — or with Alembic once the churn
-  justifies it. Without this the collector works on a fresh clone and breaks on
-  the local database.
+  a migration in `db/migrations.py` that checks `PRAGMA table_info` and applies
+  `ALTER TABLE ADD COLUMN`, bumping `PRAGMA user_version` (that is the
+  `schema_version`, currently 2) — or with Alembic once the churn justifies it.
+  Without this the collector works on a fresh clone and breaks on the local
+  database. Covered by `tests/test_migrations.py` against a v1 database.
 - **No mass-apply bot.** Volume is not the bottleneck; the pipeline filters,
   explains and prepares, with a human approving each send. Anti-bot limits are a
   design constraint, not something to work around.
@@ -82,6 +110,8 @@ place: filters + scoring is **Step 4**.
 - Add a static type checker (mypy or pyright) to CI.
 - Add a coverage gate and pre-commit hooks (ruff, quick pytest).
 - Integration test for `collect → dedupe → feed` on an in-memory database: the
-  CLI orchestration has no test today.
+  feed side is covered (`tests/test_feed_cli.py`), the network fetch is not.
+- Enrichment coverage is still partial (116 of 392 clusters); a daily
+  `enrich --top 40` plus a slower `--all` seed closes the gap.
 - Source health check (which feeds are still alive) and salary benchmarks.
 - Consider splitting `normalize/extract.py` (largest module) as it grows.

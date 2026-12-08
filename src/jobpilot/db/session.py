@@ -12,6 +12,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 from sqlmodel import Session, SQLModel, create_engine
 
+from jobpilot.db.migrations import ensure_schema
+
 
 def _sqlite_pragmas(dbapi_connection: sqlite3.Connection, _record: object) -> None:
     cursor = dbapi_connection.cursor()
@@ -49,6 +51,9 @@ def make_engine(db_url: str) -> Engine:
 
 def init_db(engine: Engine) -> None:
     SQLModel.metadata.create_all(engine)
+    # create_all() never alters an existing table, so columns added after the
+    # first release are applied by the migration step instead of being ignored
+    ensure_schema(engine)
 
 
 @contextmanager

@@ -56,6 +56,12 @@ class Settings(BaseSettings):
     # two vacancies are considered the same when titles+companies are that close
     fuzzy_threshold: int = 92
     fuzzy_window_days: int = 14
+    # enrichment (step 3.5): how many pages per run and how politely.
+    # 1 req/s sustained triggered HTTP 403 from hh after ~100 pages, so the
+    # default is one page every two seconds and a run stops on the first 403.
+    enrich_top: int = 40
+    enrich_max: int = 100
+    enrich_rps: float = 0.5
 
     def load_sources(self, only: list[str] | None = None) -> list[SourceConfig]:
         path = self.config_dir / "sources.yml"

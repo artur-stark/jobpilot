@@ -10,6 +10,7 @@ is displayed once.
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 from sqlalchemy import Column, Text, UniqueConstraint
@@ -43,6 +44,15 @@ class Vacancy(SQLModel, table=True):
     experience: str | None = Field(default=None, index=True)  # intern..lead
     language: str | None = None  # ru | en | uk
 
+    # --- step 3.5: enrichment from the hh vacancy page -----------------------
+    skills: str | None = Field(default=None, sa_column=Column(Text, nullable=True))  # JSON list
+    is_active: bool | None = Field(default=None)  # None = not enriched yet
+    valid_through: datetime | None = None
+    employment_type: str | None = None
+    salary_gross: bool | None = None  # True = "до вычета налогов"
+    enriched_at: datetime | None = None
+    enriched: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+
     published_at: datetime | None = Field(default=None, index=True)
     fetched_at: datetime = Field(default_factory=utcnow)
 
@@ -50,6 +60,16 @@ class Vacancy(SQLModel, table=True):
     source_priority: int = 50
     cluster_id: int | None = Field(default=None, foreign_key="vacancycluster.id", index=True)
     raw: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+
+    @property
+    def skill_list(self) -> list[str]:
+        if not self.skills:
+            return []
+        try:
+            value = json.loads(self.skills)
+        except ValueError:
+            return []
+        return [str(item) for item in value] if isinstance(value, list) else []
 
     @property
     def salary_label(self) -> str:

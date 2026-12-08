@@ -10,9 +10,10 @@ from datetime import UTC, datetime
 import httpx
 from rich.console import Console
 from rich.table import Table
+from sqlalchemy import or_
 from sqlmodel import Session, func, select
 
-from jobpilot import __version__
+from jobpilot import __version__, enrich
 from jobpilot.config import Settings
 from jobpilot.db import SourceRun, Vacancy, VacancyCluster, init_db, make_engine, session_scope
 from jobpilot.normalize.dedupe import insert_vacancy
@@ -108,6 +109,9 @@ def cmd_feed(args: argparse.Namespace, settings: Settings) -> int:
     items: list[dict] = []
     with session_scope(engine) as session:
         stmt = select(Vacancy).join(VacancyCluster, Vacancy.id == VacancyCluster.primary_id)
+        if not args.show_archived:
+            # is_active is NULL until a posting is enriched, so keep those too
+            stmt = stmt.where(or_(Vacancy.is_active.is_(None), Vacancy.is_active.is_(True)))
         if args.remote:
             stmt = stmt.where(Vacancy.work_format == "remote")
         if args.level:
@@ -132,6 +136,11 @@ def cmd_feed(args: argparse.Namespace, settings: Settings) -> int:
                     "published_at": published.isoformat() if published else None,
                     "published_label": published.strftime("%d.%m") if published else "-",
                     "url": vacancy.url,
+                    "skills": vacancy.skill_list,
+                    "is_active": vacancy.is_active,
+                    "valid_through": vacancy.valid_through.isoformat()
+                    if vacancy.valid_through
+                    else None,
                     "duplicates": duplicates.get(vacancy.cluster_id or 0, 1) - 1,
                 }
             )
@@ -152,11 +161,14 @@ def cmd_feed(args: argparse.Namespace, settings: Settings) -> int:
     width = console.width
     show_where = width >= 92
     show_level = width >= 100
+    show_skills = width >= 110
     show_source = width >= 118
     if show_where:
         table.add_column("where", width=16, overflow="fold")
     if show_level:
         table.add_column("lvl", width=7)
+    if show_skills:
+        table.add_column("sk", width=3, justify="right")
     if show_source:
         table.add_column("src", width=14)
         table.add_column("dup", width=4, justify="right")
@@ -171,6 +183,8 @@ def cmd_feed(args: argparse.Namespace, settings: Settings) -> int:
             row.append(", ".join(filter(None, [item["city"], item["work_format"]])) or "-")
         if show_level:
             row.append(item["experience"] or "-")
+        if show_skills:
+            row.append(str(len(item["skills"])) if item["skills"] else "-")
         if show_source:
             row.extend([item["source"], str(item["duplicates"])])
         table.add_row(*row)
@@ -186,6 +200,12 @@ def cmd_stats(args: argparse.Namespace, settings: Settings) -> int:
             select(func.count())
             .select_from(VacancyCluster)
             .where(VacancyCluster.primary_id.is_not(None))
+        ).one()
+        enriched = session.exec(
+            select(func.count()).select_from(Vacancy).where(Vacancy.enriched_at.is_not(None))
+        ).one()
+        archived = session.exec(
+            select(func.count()).select_from(Vacancy).where(Vacancy.is_active.is_(False))
         ).one()
         by_source = session.exec(
             select(Vacancy.source, func.count())
@@ -210,6 +230,8 @@ def cmd_stats(args: argparse.Namespace, settings: Settings) -> int:
     summary.add_row("vacancies stored", str(total))
     summary.add_row("unique clusters", str(clusters))
     summary.add_row("duplicates collapsed", str(max(total - clusters, 0)))
+    summary.add_row("pages enriched", str(enriched))
+    summary.add_row("postings archived", str(archived))
     console.print(summary)
 
     groups = (("by source", by_source), ("by level", by_level), ("by format", by_format))
@@ -238,6 +260,77 @@ def cmd_stats(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def cmd_enrich(args: argparse.Namespace, settings: Settings) -> int:
+    engine = _open_db(args, settings)
+    limit = args.top
+    if limit is None:
+        limit = settings.enrich_max if args.all else settings.enrich_top
+    limit = max(1, min(limit, settings.enrich_max))
+
+    outcomes = enrich.run(
+        settings,
+        engine=engine,
+        limit=limit,
+        include_enriched=args.all or bool(args.ids),
+        only_ids=list(args.ids or []) or None,
+        rps=args.rps,
+        dry_run=args.dry_run,
+    )
+    warning = next((item.title for item in outcomes if item.hh_id == "-"), None)
+    outcomes = [item for item in outcomes if item.hh_id != "-"]
+    if warning:
+        console.print(f"[yellow]{warning}[/yellow]")
+    if not outcomes:
+        if not warning:
+            console.print(
+                "[yellow]nothing to enrich: every candidate already has a page snapshot[/yellow]"
+            )
+            return 0
+        return 1
+
+    title = "enrich (dry run)" if args.dry_run else "enrich"
+    table = Table(title=f"{title} ({len(outcomes)})")
+    table.add_column("hh id", style="dim", width=11, no_wrap=True)
+    compact = console.width < 100
+    if args.dry_run:
+        table.add_column("score", justify="right", width=5, no_wrap=True)
+    else:
+        table.add_column("skills", justify="right", width=6, no_wrap=True)
+        table.add_column("lvl", width=7, no_wrap=True)
+        table.add_column("live", width=5, no_wrap=True)
+        if not compact:
+            table.add_column("time", justify="right", width=6, no_wrap=True)
+    table.add_column("title", overflow="fold", min_width=20)
+
+    failed = 0
+    for item in outcomes:
+        if item.error:
+            failed += 1
+        label = item.title if not item.error else f"{item.title}\n[red]{item.error}[/red]"
+        if args.dry_run:
+            table.add_row(item.hh_id, str(item.score), label)
+        else:
+            row = [
+                item.hh_id,
+                str(item.skills),
+                item.experience or "-",
+                "-" if item.error else ("yes" if item.is_active else "arch"),
+            ]
+            if not compact:
+                row.append(f"{item.seconds:.1f}s")
+            row.append(label)
+            table.add_row(*row)
+    console.print(table)
+    if not args.dry_run:
+        archived = sum(1 for item in outcomes if not item.error and not item.is_active)
+        with_skills = sum(1 for item in outcomes if item.skills)
+        console.print(
+            f"enriched={len(outcomes) - failed} skills_found={with_skills} "
+            f"archived={archived} errors={failed}"
+        )
+    return 1 if failed == len(outcomes) else 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="jobpilot", description="personal vacancy pipeline")
     parser.add_argument("--version", action="version", version=f"jobpilot {__version__}")
@@ -254,12 +347,24 @@ def build_parser() -> argparse.ArgumentParser:
     feed.add_argument("--remote", action="store_true", help="only remote vacancies")
     feed.add_argument("--level", action="append", metavar="LEVEL", help="middle/senior/...")
     feed.add_argument("--json", action="store_true", help="machine readable output")
+    feed.add_argument(
+        "--show-archived", action="store_true", help="include postings hh already archived"
+    )
     feed.add_argument("--db", help="override database url")
     feed.set_defaults(func=cmd_feed)
 
     stats = sub.add_parser("stats", help="coverage and source health")
     stats.add_argument("--db", help="override database url")
     stats.set_defaults(func=cmd_stats)
+
+    enrich = sub.add_parser("enrich", help="fetch hh pages: skills, grade, archive state")
+    enrich.add_argument("--top", type=int, default=None, help="pages this run")
+    enrich.add_argument("--all", action="store_true", help="seed: include every candidate")
+    enrich.add_argument("--ids", action="append", metavar="HH_ID", help="explicit hh ids")
+    enrich.add_argument("--rps", type=float, default=None, help="requests per second")
+    enrich.add_argument("--dry-run", action="store_true", help="show selection, no requests")
+    enrich.add_argument("--db", help="override database url")
+    enrich.set_defaults(func=cmd_enrich)
     return parser
 
 
