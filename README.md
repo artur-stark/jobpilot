@@ -115,6 +115,7 @@ python3 -m venv .venv
 .venv/bin/jobpilot collect             # fetch all enabled sources
 .venv/bin/jobpilot enrich --top 40     # hh pages: skills, grade, archive state
 .venv/bin/jobpilot feed --limit 20     # deduplicated feed (archived hidden)
+.venv/bin/jobpilot shortlist --top 10  # persona-ranked matches with reasons
 .venv/bin/jobpilot feed --remote --level middle
 .venv/bin/jobpilot stats               # coverage and source health
 ```
@@ -149,6 +150,34 @@ Politeness policy, learned the hard way: 1 req/s sustained earns **HTTP 403 afte
 solving, no proxy rotation.
 
 `feed` hides archived postings unless `--show-archived` is passed.
+
+## Scoring (step 4)
+
+Collection is broad on purpose; relevance is decided locally and **explainably**.
+`config/filters.yml` holds the rules (weights, salary target, freshness, geo,
+seniority, scam and agency markers), `config/profile.yml` holds the four personas.
+`normalize/score.py` only implements them.
+
+| Stage | What it does |
+| --- | --- |
+| hard filters | archived (`is_active`), `validThrough` in the past, older than `freshness.max_age_days`, scam markers, geo outside `cities_allow` (remote is fine), grade outside `allow`, junior/intern titles without `allow_junior_if.salary_min`, persona-level `exclude` |
+| skills (0.45) | `must_have` at 70% + `nice_have` at 30%, matched word-bounded with aliases (`js` ↔ `javascript`, `cpp` ↔ `c++`); **the vacancy title must match one of the persona `target_titles`**, otherwise the component is cut by 40% |
+| seniority (0.25) | distance from `seniority.target` (middle = 1.0, one step = 0.6, two = 0.25, unknown = 0.5) |
+| salary (0.15) | compared **net of tax**: gross postings are converted (NDFL 13%), `salary.target_min` is the reference, a missing range scores 0.4, a foreign currency 0.5 |
+| format (0.15) | remote 1.0, hybrid 0.8, office at home 0.6, office elsewhere 0.1, unknown 0.5 |
+| penalties | postings mentioning `agency_markers` keep 90% of the score |
+
+Every score carries `reasons[]` and `gaps[]`, so a decision can be read, not
+guessed. A persona can scope a word to the title with `title:` — `python_backend`
+excludes `title:qa` but still accepts a backend posting that mentions QA.
+
+```bash
+jobpilot feed --score --min-score 0.6      # ranked feed, blockers dropped
+jobpilot shortlist --top 10 --explain      # best matches + why / what is missing
+jobpilot shortlist --persona js_fullstack  # one persona only
+jobpilot show 323                          # full card: fields, scores, reasons
+jobpilot open 323                          # open the posting in a browser
+```
 
 ## Dedupe
 

@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import webbrowser
 from datetime import UTC, datetime
 
 import httpx
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
 from sqlalchemy import or_
 from sqlmodel import Session, func, select
 
-from jobpilot import __version__, enrich
+from jobpilot import __version__, enrich, shortlist
 from jobpilot.config import Settings
 from jobpilot.db import SourceRun, Vacancy, VacancyCluster, init_db, make_engine, session_scope
 from jobpilot.normalize.dedupe import insert_vacancy
@@ -104,9 +106,38 @@ def _dup_counts(session: Session) -> dict[int, int]:
     return {cluster_id: count for cluster_id, count in rows if cluster_id is not None}
 
 
+def _feed_item(vacancy: Vacancy, duplicates: dict[int, int]) -> dict:
+    published = vacancy.published_at or vacancy.fetched_at
+    return {
+        "id": vacancy.id,
+        "source": vacancy.source,
+        "title": vacancy.title,
+        "company": vacancy.company,
+        "salary": vacancy.salary_label,
+        "city": vacancy.city,
+        "work_format": vacancy.work_format,
+        "experience": vacancy.experience,
+        "language": vacancy.language,
+        "published_at": published.isoformat() if published else None,
+        "published_label": published.strftime("%d.%m") if published else "-",
+        "url": vacancy.url,
+        "skills": vacancy.skill_list,
+        "is_active": vacancy.is_active,
+        "valid_through": vacancy.valid_through.isoformat() if vacancy.valid_through else None,
+        "duplicates": duplicates.get(vacancy.cluster_id or 0, 1) - 1,
+    }
+
+
+def _freshness(vacancy: Vacancy) -> float:
+    published = vacancy.published_at or vacancy.fetched_at
+    if published.tzinfo is None:
+        published = published.replace(tzinfo=UTC)
+    return published.timestamp()
+
+
 def cmd_feed(args: argparse.Namespace, settings: Settings) -> int:
     engine = _open_db(args, settings)
-    items: list[dict] = []
+    scored = args.score or args.min_score > 0 or bool(args.persona)
     with session_scope(engine) as session:
         stmt = select(Vacancy).join(VacancyCluster, Vacancy.id == VacancyCluster.primary_id)
         if not args.show_archived:
@@ -116,38 +147,40 @@ def cmd_feed(args: argparse.Namespace, settings: Settings) -> int:
             stmt = stmt.where(Vacancy.work_format == "remote")
         if args.level:
             stmt = stmt.where(Vacancy.experience.in_(args.level))
-        stmt = stmt.order_by(
-            func.coalesce(Vacancy.published_at, Vacancy.fetched_at).desc()
-        ).limit(args.limit)
+        if not scored:
+            # scoring has to see every row before it can cut the list
+            stmt = stmt.order_by(
+                func.coalesce(Vacancy.published_at, Vacancy.fetched_at).desc()
+            ).limit(args.limit)
+        vacancies = list(session.exec(stmt).all())
         duplicates = _dup_counts(session)
-        for vacancy in session.exec(stmt).all():
-            published = vacancy.published_at or vacancy.fetched_at
-            items.append(
-                {
-                    "id": vacancy.id,
-                    "source": vacancy.source,
-                    "title": vacancy.title,
-                    "company": vacancy.company,
-                    "salary": vacancy.salary_label,
-                    "city": vacancy.city,
-                    "work_format": vacancy.work_format,
-                    "experience": vacancy.experience,
-                    "language": vacancy.language,
-                    "published_at": published.isoformat() if published else None,
-                    "published_label": published.strftime("%d.%m") if published else "-",
-                    "url": vacancy.url,
-                    "skills": vacancy.skill_list,
-                    "is_active": vacancy.is_active,
-                    "valid_through": vacancy.valid_through.isoformat()
-                    if vacancy.valid_through
-                    else None,
-                    "duplicates": duplicates.get(vacancy.cluster_id or 0, 1) - 1,
-                }
-            )
+
+    items: list[dict] = []
+    if scored:
+        try:
+            ranked = shortlist.rank(vacancies, settings, persona=args.persona)
+        except ValueError as exc:
+            console.print(f"[red]{exc}[/red]")
+            return 1
+        ranked.sort(key=lambda row: (row.top.score if row.top else -1.0, _freshness(row.vacancy)))
+        ranked.reverse()
+        for row in ranked:
+            if row.top is None or row.top.score < args.min_score:
+                continue
+            item = _feed_item(row.vacancy, duplicates)
+            item["score"] = row.top.score
+            item["persona"] = row.top.persona
+            item["reasons"] = row.top.reasons
+            item["gaps"] = row.top.gaps
+            items.append(item)
+        items = items[: args.limit]
+    else:
+        items = [_feed_item(vacancy, duplicates) for vacancy in vacancies]
 
     if args.json:
         console.print_json(json.dumps(items, ensure_ascii=False))
         return 0
+
 
     if not items:
         console.print("[yellow]feed is empty - run `jobpilot collect` first[/yellow]")
@@ -155,7 +188,9 @@ def cmd_feed(args: argparse.Namespace, settings: Settings) -> int:
 
     table = Table(title=f"jobpilot feed ({len(items)})")
     table.add_column("date", style="dim", width=8)
-    table.add_column("title", overflow="fold")
+    if scored:
+        table.add_column("score", width=5, justify="right", no_wrap=True)
+    table.add_column("title", overflow="fold", min_width=24)
     table.add_column("salary", width=19, overflow="fold")
 
     width = console.width
@@ -163,6 +198,11 @@ def cmd_feed(args: argparse.Namespace, settings: Settings) -> int:
     show_level = width >= 100
     show_skills = width >= 110
     show_source = width >= 118
+    if scored:  # score+persona already take the room the provenance used
+        show_source = False
+        show_skills = width >= 126
+    if scored:
+        table.add_column("persona", width=14, no_wrap=True)
     if show_where:
         table.add_column("where", width=16, overflow="fold")
     if show_level:
@@ -174,11 +214,17 @@ def cmd_feed(args: argparse.Namespace, settings: Settings) -> int:
         table.add_column("dup", width=4, justify="right")
 
     for item in items:
-        row = [
-            item["published_label"],
-            f"{item['title']}\n[dim]{item['company'] or '-'}[/dim]",
-            item["salary"],
-        ]
+        row = [item["published_label"]]
+        if scored:
+            row.append(f"{item.get('score', 0):.2f}")
+        row.extend(
+            [
+                f"{item['title']}\n[dim]{item['company'] or '-'}[/dim]",
+                item["salary"],
+            ]
+        )
+        if scored:
+            row.append(item.get("persona") or "-")
         if show_where:
             row.append(", ".join(filter(None, [item["city"], item["work_format"]])) or "-")
         if show_level:
@@ -331,6 +377,154 @@ def cmd_enrich(args: argparse.Namespace, settings: Settings) -> int:
     return 1 if failed == len(outcomes) else 0
 
 
+def cmd_shortlist(args: argparse.Namespace, settings: Settings) -> int:
+    engine = _open_db(args, settings)
+    try:
+        with session_scope(engine) as session:
+            rows = shortlist.shortlist(
+                session,
+                settings,
+                limit=args.top,
+                min_score=args.min_score,
+                persona=args.persona,
+                include_archived=args.show_archived,
+            )
+            duplicates = _dup_counts(session)
+            items = []
+            for row in rows:
+                top = row.top
+                if top is None:  # pragma: no cover - shortlist() already filters these
+                    continue
+                item = _feed_item(row.vacancy, duplicates)
+                item["score"] = top.score
+                item["persona"] = top.persona
+                item["parts"] = {key: round(value, 3) for key, value in top.parts.items()}
+                item["reasons"] = top.reasons
+                item["gaps"] = top.gaps
+                items.append(item)
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return 1
+
+    if args.json:
+        console.print_json(json.dumps(items, ensure_ascii=False))
+        return 0
+    if not items:
+        console.print(
+            "[yellow]shortlist is empty: run `jobpilot enrich`, then lower --min-score[/yellow]"
+        )
+        return 1
+
+    table = Table(title=f"jobpilot shortlist ({len(items)})")
+    table.add_column("score", width=5, justify="right", no_wrap=True)
+    table.add_column("persona", width=14, no_wrap=True)
+    table.add_column("id", width=5, justify="right", no_wrap=True)
+    table.add_column("title", overflow="fold")
+    table.add_column("salary", width=17, overflow="fold")
+    for item in items:
+        table.add_row(
+            f"{item['score']:.2f}",
+            item["persona"],
+            str(item["id"]),
+            f"{item['title']}\n[dim]{item['company'] or '-'} · {item['city'] or '?'}"
+            f" · {item['work_format'] or '?'}[/dim]",
+            item["salary"],
+        )
+    console.print(table)
+
+    if args.explain:
+        for item in items:
+            console.print(f"\n[bold]#{item['id']} {item['title']}[/bold]")
+            for reason in item["reasons"]:
+                console.print(f"  [green]+[/green] {reason}")
+            for gap in item["gaps"]:
+                console.print(f"  [yellow]-[/yellow] {gap}")
+    return 0
+
+
+def cmd_show(args: argparse.Namespace, settings: Settings) -> int:
+    engine = _open_db(args, settings)
+    with session_scope(engine) as session:
+        vacancy = session.get(Vacancy, args.id)
+        duplicates = _dup_counts(session) if vacancy else {}
+    if vacancy is None:
+        console.print(f"[red]no vacancy with id {args.id}[/red]")
+        return 1
+
+    row = shortlist.rank([vacancy], settings)[0]
+    if args.json:
+        item = _feed_item(vacancy, duplicates)
+        item["matches"] = [match.as_dict() for match in row.matches]
+        console.print_json(json.dumps(item, ensure_ascii=False))
+        return 0
+
+    lines = [
+        f"[bold]{vacancy.title}[/bold]",
+        f"{vacancy.company or '-'} · {vacancy.city or '?'} · "
+        f"{vacancy.work_format or '?'} · {vacancy.experience or '?'}",
+        f"salary: {vacancy.salary_label}" + (" (gross)" if vacancy.salary_gross else ""),
+        f"skills: {', '.join(vacancy.skill_list) or '-'}",
+        f"link: [blue]{vacancy.url}[/blue]",
+        f"source: {vacancy.source} · cluster {vacancy.cluster_id} · "
+        f"duplicates {duplicates.get(vacancy.cluster_id or 0, 1) - 1}",
+    ]
+    if vacancy.valid_through:
+        lines.append(f"отклик до: {vacancy.valid_through:%d.%m.%Y}")
+    if vacancy.enriched_at:
+        lines.append(f"страница собрана: {vacancy.enriched_at:%d.%m %H:%M}")
+    console.print(Panel("\n".join(lines), title=f"vacancy #{vacancy.id}"))
+
+    table = Table(title="personas")
+    for column in ("persona", "score", "skills", "level", "salary", "format", "status"):
+        table.add_column(column, justify="right" if column == "score" else "left")
+    for match in row.matches:
+        parts = match.parts
+        status = "[red]blocked[/red]" if match.blockers else "[green]ok[/green]"
+        table.add_row(
+            match.persona,
+            f"{match.score:.2f}",
+            f"{parts['skills']:.2f}",
+            f"{parts['seniority']:.2f}",
+            f"{parts['salary']:.2f}",
+            f"{parts['format']:.2f}",
+            status,
+        )
+    console.print(table)
+
+    for match in row.matches:
+        if not match.blockers:
+            continue
+        console.print(f"[red]{match.persona}: {', '.join(match.blockers)}[/red]")
+
+    top = row.top
+    if top:
+        console.print(f"\n[bold]best: {top.persona} {top.score:.2f}[/bold]")
+        for reason in top.reasons:
+            console.print(f"  [green]+[/green] {reason}")
+        for gap in top.gaps:
+            console.print(f"  [yellow]-[/yellow] {gap}")
+
+    if vacancy.description:
+        excerpt = vacancy.description.strip()[:800]
+        console.print(Panel(excerpt, title="description"))
+    return 0
+
+
+def cmd_open(args: argparse.Namespace, settings: Settings) -> int:
+    engine = _open_db(args, settings)
+    with session_scope(engine) as session:
+        vacancy = session.get(Vacancy, args.id)
+    if vacancy is None:
+        console.print(f"[red]no vacancy with id {args.id}[/red]")
+        return 1
+    console.print(vacancy.url)
+    if args.print or args.dry_run:
+        return 0
+    if not webbrowser.open(vacancy.url):
+        console.print("[yellow]no browser here: open the url above manually[/yellow]")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="jobpilot", description="personal vacancy pipeline")
     parser.add_argument("--version", action="version", version=f"jobpilot {__version__}")
@@ -347,11 +541,41 @@ def build_parser() -> argparse.ArgumentParser:
     feed.add_argument("--remote", action="store_true", help="only remote vacancies")
     feed.add_argument("--level", action="append", metavar="LEVEL", help="middle/senior/...")
     feed.add_argument("--json", action="store_true", help="machine readable output")
+    feed.add_argument("--score", action="store_true", help="rank by persona score")
+    feed.add_argument(
+        "--min-score", type=float, default=0.0, help="drop anything below this score"
+    )
+    feed.add_argument("--persona", metavar="ID", help="score against one persona")
     feed.add_argument(
         "--show-archived", action="store_true", help="include postings hh already archived"
     )
     feed.add_argument("--db", help="override database url")
     feed.set_defaults(func=cmd_feed)
+
+    best = sub.add_parser("shortlist", help="best matches with reasons and gaps")
+    best.add_argument("--top", type=int, default=10)
+    best.add_argument("--min-score", type=float, default=0.0)
+    best.add_argument("--persona", metavar="ID", help="only this persona")
+    best.add_argument("--explain", action="store_true", help="print reasons and gaps")
+    best.add_argument("--json", action="store_true")
+    best.add_argument(
+        "--show-archived", action="store_true", help="include postings hh already archived"
+    )
+    best.add_argument("--db", help="override database url")
+    best.set_defaults(func=cmd_shortlist)
+
+    show = sub.add_parser("show", help="one vacancy: fields, scores, reasons, gaps")
+    show.add_argument("id", type=int, help="vacancy id from feed/shortlist")
+    show.add_argument("--json", action="store_true")
+    show.add_argument("--db", help="override database url")
+    show.set_defaults(func=cmd_show)
+
+    opener = sub.add_parser("open", help="open the vacancy url in a browser")
+    opener.add_argument("id", type=int, help="vacancy id from feed/shortlist")
+    opener.add_argument("--print", action="store_true", help="only print the url")
+    opener.add_argument("--dry-run", action="store_true", help="alias of --print")
+    opener.add_argument("--db", help="override database url")
+    opener.set_defaults(func=cmd_open)
 
     stats = sub.add_parser("stats", help="coverage and source health")
     stats.add_argument("--db", help="override database url")

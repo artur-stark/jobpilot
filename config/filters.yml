@@ -1,6 +1,23 @@
 # Hard filters, applied before scoring (step 4 of the roadmap).
 # The collector stores everything; filtering/scoring reads these settings.
 
+# Weights of the final score; the four must sum to 1.0.
+weights:
+  skills: 0.45
+  seniority: 0.25
+  salary: 0.15
+  format: 0.15
+
+# Salary is compared net of tax ("на руки"); gross postings are converted
+# with NDFL 13% before the comparison.
+salary:
+  target_min: 150000 # RUB, monthly, net
+  target_max: 300000
+
+# Anything older than this is not worth an application, even if still live.
+freshness:
+  max_age_days: 45
+
 locations:
   home_city: Екатеринбург
   # hh area ids: 3 = Екатеринбург, 1261 = Свердловская область, 113 = Россия

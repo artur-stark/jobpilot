@@ -18,7 +18,9 @@ personas:
       - Разработчик Python
     must_have: [python, sql, linux, git]
     nice_have: [fastapi, django, docker, postgresql, redis, asyncio, rest, pytest]
-    exclude: [1С, bitrix, "только продажи"]
+    # "title:" narrows a word to the vacancy title: a backend posting may mention
+    # QA in its requirements, a QA posting is not a backend job
+    exclude: [1С, bitrix, "только продажи", "title:qa", "title:тестировщик"]
 
   - id: js_fullstack
     weight: 1.0

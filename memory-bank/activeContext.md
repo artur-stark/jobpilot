@@ -1,58 +1,60 @@
 # Active Context
 
-Updated: 2026-12-09 · branch `main` · step 3.5 shipped (uncommitted at the time of
-writing), step 4 is next.
+Updated: 2026-12-09 · branch `main` · steps 3.5 and 4 shipped, step 5 is next.
 
 ## Current focus
 
-**Step 4 — hard filters + persona scoring.** Enrichment (3.5) is done, so skills
-and liveness now exist in the database.
+**Step 5 — cover letters + review queue.** Steps 3.5 (enrichment) and 4
+(scoring) are done, so the pipeline can now say *which* vacancy is worth a letter
+and *why*. What is missing for step 5 is the fuel: `config/profile.yml` still has
+empty `facts` and `projects`.
 
-What 3.5 delivered:
-- `src/jobpilot/sources/hh_page.py` — SSR page parser. Anchors: `JobPosting`
-  JSON-LD (title/company/city/description/`datePosted`/`validThrough`) and
-  `data-qa` markers (`skills-element`, `vacancy-experience`,
-  `common-employment-text`, `vacancy-archive-description`). Grade falls back to
-  the `Требуемый опыт:` meta tag for archived pages.
-- `src/jobpilot/enrich.py` — candidate selection (coarse persona/salary/remote/
-  city score + the seniority/scam/geo subset of `filters.yml`), one request per
-  cluster, writes to the cluster primary, `enriched_at` = done marker,
-  `--dry-run`, stop-on-403.
-- `db/migrations.py` — `PRAGMA user_version` = schema version (now 2) plus
-  `ALTER TABLE ADD COLUMN` for `skills`, `is_active`, `valid_through`,
-  `employment_type`, `salary_gross`, `enriched_at`, `enriched`.
-- CLI: `jobpilot enrich [--top N|--all|--ids ID|--rps R|--dry-run]`,
-  `feed --show-archived` (archived hidden by default), `stats` counts enriched
-  pages and archived postings.
+What step 4 delivered:
+- `src/jobpilot/normalize/score.py` — `blockers()` (hard filters) and
+  `evaluate()`/`best()`: weights `0.45 skills + 0.25 seniority + 0.15 salary +
+  0.15 format` from `config/filters.yml`, with `reasons[]`, `gaps[]`, per-component
+  `parts` and `passed`. Skills are word-bounded with aliases; a `target_titles`
+  miss costs 40%; salary is compared net of NDFL (13%); agencies keep 90%.
+- `src/jobpilot/shortlist.py` — service: primaries → ranked, hard filters →
+  `--min-score` → sort by score/freshness.
+- CLI: `feed --score/--min-score/--persona`, `shortlist [--top|--min-score|
+  --persona|--explain|--json|--show-archived]`, `show <id>` (card + persona
+  table + reasons/gaps), `open <id> [--print]`.
+- Config: weights, `salary.target_min`, `freshness.max_age_days` in
+  `filters.yml`; `title:qa` / `title:тестировщик` scoped exclusions in
+  `profile.yml`.
 
 ## Verified numbers (2026-12-09)
 
-- `pytest` → 63 passed; `ruff check src tests` → clean.
-- Migration applied to the live DB: `user_version = 2`, 545 rows intact.
-- First enrichment pass: 116 pages, 49 with skills, 51 archived, 12 × HTTP 403.
-  Rate limiting starts after ~100 pages at 1 req/s → defaults are now 0.5 rps,
-  40 per run, stop at the first 403/429.
-- Archive detection checked on live pages in both directions (2 archived with
-  markers + banner, 2 live with neither).
+- `pytest` → all green (86+ tests); `ruff check src tests` → clean.
+- Live shortlist on the 545-row DB: top-10 is fullstack/backend/QA-automation/
+  embedded with scores 0.70–0.83; archived, scam, junior-without-salary, stale
+  and out-of-geo rows are gone. `show` renders the persona table and reasons.
+- First dry run exposed two ranking bugs, both fixed and pinned by tests: a QA
+  posting scored highest for the backend persona (shared keywords, no title
+  check), and "Инженер по разработке" matched "Инженер по тестированию" through
+  the word "по".
 
-## Next steps (step 4)
+## Next steps (step 5)
 
-1. `normalize/score.py`: hard filters from `config/filters.yml` (geo, seniority,
-   scam patterns, salary floor) and the weighted score
-   `0.45 skills + 0.25 seniority + 0.15 salary + 0.15 format` with `reasons[]`
-   and `gaps[]`; skills come from `Vacancy.skill_list`.
-2. CLI: `feed --score`, `shortlist`, `show <id>`, `open <id>`.
-3. Tests: scoring table-driven per persona, plus a `collect → dedupe → feed`
-   integration test on in-memory SQLite.
+1. Fill `config/profile.yml`: `facts` (with numbers) and `projects` — required
+   before any letter is generated.
+2. `letters/generate.py`: persona + vacancy → letter from profile facts only,
+   `letters/validate.py` rejecting every number/technology/company that is not in
+   the profile. A fact without a source never reaches an outgoing message.
+3. Telegram review queue (aiogram) — human approves, nothing auto-sends.
+4. Tests: validator rejects invented facts, letter picks the most relevant
+   project by stack overlap.
 
 ## Blockers / open questions
 
-- `config/profile.yml` `facts` and `projects` are empty — required for step 5
-  (cover letters). Also still missing: TG channel, IMAP app-password, LLM key.
-- Enrichment coverage is 116 of 392 clusters; run `enrich --top 40` after each
-  collect, with the occasional slower `--all`.
-- Superjob API answers 403 and its site is an SPA; getmatch is a Next.js client
-  app; Habr vacancy pages carry no JSON-LD (RSS only). All parked.
+- `config/profile.yml` `facts` / `projects` empty; also missing: TG channel id,
+  LLM key (optional), IMAP app-password (later, tracker).
+- `personas` weights and `target_titles` are first guesses; calibrate against
+  the first ~20 real applications.
+- Enrichment coverage 116 of 392 clusters: run `enrich --top 40` after each
+  collect.
+- Superjob API 403 / SPA, getmatch Next.js, Habr no JSON-LD — all parked.
 
 ## Links
 
